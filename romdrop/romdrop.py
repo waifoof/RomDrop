@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""RomDrop - paste a link on your phone and your Batocera box downloads it
+and puts the game in the right folder.
+
+Page:        http://<your box's ip>:8088
+Drop folder: /userdata/romdrop/drop (romdrop/drop on the share)
+Log:         /userdata/system/logs/romdrop.log
+
+Optional settings (env vars, or put them in /userdata/system/romdrop/romdrop.conf):
+  ROMDROP_PORT  ROMDROP_ROMS  ROMDROP_BASE  ROMDROP_LOG  ROMDROP_PIN
+
+Only grab stuff you're allowed to.  github.com/waifoof/RomDrop - MIT
+"""
+import os, re, sys, json, time, shutil, zipfile, threading, subprocess, queue, html, traceback
+import urllib.request, urllib.parse, urllib.error
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+ROMS = os.environ.get("ROMDROP_ROMS", "/userdata/roms")
+BASE = os.environ.get("ROMDROP_BASE", "/userdata/romdrop")
+WORK = os.path.join(BASE, ".work")
+DROP = os.path.join(BASE, "drop")
+UNSORTED = os.path.join(BASE, "unsorted")
+LOG = os.environ.get("ROMDROP_LOG", "/userdata/system/logs/romdrop.log")
+PORT = int(os.environ.get("ROMDROP_PORT", "8088"))
+PIN = os.environ.get("ROMDROP_PIN", "").strip()
+
+# which systems are which
+ARCADE = {"mame", "fbneo", "neogeo", "naomi", "naomi2", "atomiswave", "cave3rd", "model2", "model3",
+          "daphne", "gaelco", "namco22", "namco2x6", "hikaru", "systemsp", "triforce"}
+CD_CHD = {"psx", "saturn", "segacd", "megacd", "pcenginecd", "dreamcast", "3do", "neogeocd", "jaguarcd",
+          "pcfx", "amigacd32", "cdi"}
+RAW_DISC = {"gamecube", "wii", "psp", "ps2", "xbox", "xbox360", "ps3"}
+# file types that only belong to one system
+EXT = {".nes": "nes", ".fds": "fds", ".sfc": "snes", ".smc": "snes", ".gba": "gba", ".gb": "gb",
+       ".gbc": "gbc", ".nds": "nds", ".n64": "n64", ".z64": "n64", ".v64": "n64", ".sms": "mastersystem",
+       ".gg": "gamegear", ".md": "megadrive", ".gen": "megadrive", ".smd": "megadrive", ".32x": "sega32x",
+       ".pce": "pcengine", ".sgx": "supergrafx", ".a26": "atari2600", ".a52": "atari5200", ".a78": "atari7800",
+       ".lnx": "lynx", ".jag": "jaguar", ".ngp": "ngp", ".ngc": "ngpc", ".ws": "wswan", ".wsc": "wswanc",
+       ".vb": "virtualboy", ".min": "pokemini", ".col": "colecovision", ".int": "intellivision",
+       ".vec": "vectrex", ".sg": "sg1000", ".rvz": "gamecube", ".gcm": "gamecube", ".wbfs": "wii",
+       ".cso": "psp", ".pbp": "psp", ".3ds": "3ds", ".cci": "3ds", ".nsp": "switch", ".xci": "switch",
+       ".d64": "c64", ".t64": "c64", ".prg": "c64", ".adf": "amiga500", ".gdi": "dreamcast", ".cdi": "dreamcast"}
+# names to look for in links/filenames (longest match wins)
+NAMES = {
+    "playstation portable": "psp", "psp": "psp", "playstation 2": "ps2", "ps2": "ps2",
+    "playstation": "psx", "psx": "psx", "ps1": "psx", "psone": "psx",
+    "super nintendo": "snes", "super famicom": "snes", "snes": "snes", "sfc": "snes",
+    "famicom disk": "fds", "nintendo entertainment system": "nes", "famicom": "nes", "nes": "nes",
+    "nintendo 64": "n64", "n64": "n64", "game boy advance": "gba", "gameboy advance": "gba", "gba": "gba",
+    "game boy color": "gbc", "gameboy color": "gbc", "gbc": "gbc", "game boy": "gb", "gameboy": "gb",
+    "nintendo ds": "nds", "nds": "nds", "gamecube": "gamecube", "game cube": "gamecube", "wii": "wii",
+    "nintendo 3ds": "3ds", "3ds": "3ds",
+    "mega drive": "megadrive", "megadrive": "megadrive", "genesis": "megadrive",
+    "mega cd": "megacd", "mega-cd": "megacd", "sega cd": "megacd", "segacd": "megacd",
+    "master system": "mastersystem", "game gear": "gamegear", "gamegear": "gamegear", "32x": "sega32x",
+    "saturn": "saturn", "dreamcast": "dreamcast", "naomi": "naomi", "atomiswave": "atomiswave",
+    "turbografx cd": "pcenginecd", "turbografx-cd": "pcenginecd", "pc engine cd": "pcenginecd",
+    "pce-cd": "pcenginecd", "turbografx": "pcengine", "pc engine": "pcengine", "pcengine": "pcengine",
+    "neo geo cd": "neogeocd", "neo geo pocket color": "ngpc", "neo geo pocket": "ngp",
+    "neo geo": "neogeo", "neogeo": "neogeo", "mame": "mame", "fbneo": "fbneo", "arcade": "mame",
+    "atari 2600": "atari2600", "atari 7800": "atari7800", "atari lynx": "lynx", "jaguar": "jaguar",
+    "wonderswan color": "wswanc", "wonderswan": "wswan", "virtual boy": "virtualboy",
+    "3do": "3do", "triforce": "triforce", "xbox 360": "xbox360", "xbox": "xbox", "commodore 64": "c64",
+}
+ARCHIVES = (".zip", ".7z", ".rar")
+DISC_RE = re.compile(r"\s*[(\[](?:disc|disk|cd)\s*([0-9]+|[a-d])\b[^)\]]*[)\]]", re.I)
+DISC_EXTS = (".chd", ".rvz", ".iso", ".cso", ".gcm", ".pbp", ".gdi", ".cdi")
+
+# jobs + logging
+jobs = []            # list of dicts shown on the page
+jobs_lock = threading.Lock()
+work_q = queue.Queue()
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    try:
+        with open(LOG, "a") as f: f.write(line + "\n")
+    except OSError:
+        pass
+
+def new_job(src, system):
+    j = {"id": len(jobs) + 1, "src": src, "system": system, "status": "queued", "detail": "", "t": time.time()}
+    with jobs_lock: jobs.append(j)
+    work_q.put(j)
+    return j
+
+def setj(j, status, detail=""):
+    j["status"] = status; j["detail"] = detail
+    log(f"[{j['id']}] {status}: {detail or j['src']}")
+
+# helpers
+def guess_from_names(*texts):
+    t = " ".join(texts).lower().replace("_", " ").replace("%20", " ")
+    for key in sorted(NAMES, key=len, reverse=True):
+        if re.search(r"(?<![a-z0-9])" + re.escape(key) + r"(?![a-z0-9])", t):
+            return NAMES[key]
+    return None
+
+def guess_from_files(paths):
+    votes = {}
+    for p in paths:
+        s = EXT.get(os.path.splitext(p)[1].lower())
+        if s: votes[s] = votes.get(s, 0) + 1
+    return max(votes, key=votes.get) if votes else None
+
+def safe_name(n):
+    n = urllib.parse.unquote(n).replace("/", "_").replace("\\", "_").strip()
+    return n or "download.bin"
+
+def extract(archive, dest):
+    os.makedirs(dest, exist_ok=True)
+    if archive.lower().endswith(".zip"):
+        with zipfile.ZipFile(archive) as z:
+            for m in z.infolist():
+                target = os.path.realpath(os.path.join(dest, m.filename))
+                if not target.startswith(os.path.realpath(dest) + os.sep) and target != os.path.realpath(dest):
+                    continue                                   # skip anything trying to escape the folder
+                if m.is_dir(): os.makedirs(target, exist_ok=True); continue
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with z.open(m) as s, open(target, "wb") as d: shutil.copyfileobj(s, d, 8 << 20)
+        return True
+    exe = shutil.which("7z") or shutil.which("7za") or shutil.which("7zr")
+    if exe:
+        r = subprocess.run([exe, "x", "-y", "-o" + dest, archive], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        return r.returncode == 0
+    return False
+
+def cue_parts(path):
+    base, out = os.path.dirname(path), []
+    try:
+        for line in open(path, errors="replace"):
+            m = re.search(r'FILE\s+"([^"]+)"', line) or re.search(r"FILE\s+(\S+)", line)
+            if path.lower().endswith(".gdi"):
+                parts = line.split()
+                if len(parts) >= 5 and "." in parts[4]: out.append(os.path.join(base, parts[4].strip('"'))); continue
+            if m: out.append(os.path.join(base, m.group(1)))
+    except OSError:
+        pass
+    return out
+
+def place(src, system, name=None):
+    d = os.path.join(ROMS, system); os.makedirs(d, exist_ok=True)
+    dst = os.path.join(d, name or os.path.basename(src))
+    if os.path.exists(dst) or os.path.exists(os.path.join(d, ".discs", os.path.basename(dst))): return dst, False
+    shutil.move(src, dst); return dst, True
+
+def disc_no(name):
+    v = DISC_RE.search(name).group(1)
+    return int(v) if v.isdigit() else ord(v.lower()) - 96
+
+def takes_m3u(system):
+    try:
+        cfg = open("/usr/share/emulationstation/es_systems.cfg", encoding="utf-8", errors="replace").read()
+        m = re.search(r"<name>%s</name>.*?<extension>(.*?)</extension>" % re.escape(system), cfg, re.S)
+        if m: return ".m3u" in m.group(1).lower()
+    except OSError:
+        pass
+    return system in CD_CHD
+
+def make_m3us(system, _ignored=None):
+    # turn "(Disc N)" files into one .m3u per game, including discs that came in separately
+    if not takes_m3u(system): return
+    root = os.path.join(ROMS, system); hid = os.path.join(root, ".discs")
+    def title(n): return DISC_RE.sub("", os.path.splitext(n)[0]).strip()
+    loose = {}
+    for f in os.listdir(root):
+        if os.path.isfile(os.path.join(root, f)) and f.lower().endswith(DISC_EXTS) and DISC_RE.search(f):
+            loose.setdefault(title(f), []).append(f)
+    hidden = {}
+    if os.path.isdir(hid):
+        for f in os.listdir(hid):
+            if f.lower().endswith(DISC_EXTS) and DISC_RE.search(f): hidden.setdefault(title(f), []).append(f)
+    for t, fs in loose.items():
+        if len(fs) + len(hidden.get(t, [])) < 2: continue          # only one disc so far
+        os.makedirs(hid, exist_ok=True)
+        for f in fs:
+            dst = os.path.join(hid, f)
+            if not os.path.exists(dst): shutil.move(os.path.join(root, f), dst)
+        discs = sorted(set(hidden.get(t, []) + fs), key=disc_no)
+        with open(os.path.join(root, t + ".m3u"), "w", newline="\n") as m:
+            m.write("".join(".discs/" + d + "\n" for d in discs))
+        log(f"playlist: {system}/{t}.m3u ({len(discs)} discs)")
+
+def reload_es():
+    try: urllib.request.urlopen("http://127.0.0.1:1234/reloadgames", timeout=10).read()
+    except Exception: pass
+
+# sorting
+def sort_path(path, system_hint, j, hint_text=""):
+    # returns the files it placed, or None if it couldn't work out the system
+    name = os.path.basename(path); ext = os.path.splitext(name)[1].lower()
+    system = system_hint if system_hint and system_hint != "auto" else None
+    placed = []
+    if not system: system = guess_from_names(hint_text, name)
+
+    # arcade sets have to stay zipped
+    if ext == ".zip" and system in ARCADE:
+        dst, new = place(path, system); return [dst] if new else []
+
+    if ext not in ARCHIVES:
+        system = system or guess_from_files([name])
+        if not system:
+            return None
+        if ext in (".cue", ".gdi", ".iso", ".bin") and system in CD_CHD:
+            return convert_discs([path], os.path.dirname(path), system)
+        dst, new = place(path, system); return [dst] if new else []
+
+    # an archive: look inside
+    work = os.path.join(WORK, f"j{j['id']}-{int(time.time()*1000)}")
+    if not extract(path, work):
+        raise RuntimeError("couldn't open the archive (damaged, or 7z/rar without a 7z tool)")
+    files = [os.path.join(r, f) for r, _, fs in os.walk(work) for f in fs]
+    if not system:
+        top = {os.path.relpath(f, work).split(os.sep)[0] for f in files}
+        system = guess_from_names(" ".join(top)) or guess_from_files(files)
+    inner_zips = [f for f in files if f.lower().endswith(ARCHIVES)]
+    loose = [f for f in files if not f.lower().endswith(ARCHIVES)]
+
+    if not system:
+        # zip full of zips with no clue what it is - try each one
+        if inner_zips and not loose:
+            out = []
+            for z in inner_zips:
+                r = sort_path(z, None, j, hint_text + " " + name)
+                if r is None: return None
+                out += r
+            shutil.rmtree(work, ignore_errors=True); os.remove(path); return out
+        shutil.rmtree(work, ignore_errors=True); return None
+
+    if system in ARCADE:
+        # pack of arcade sets - keep each one zipped
+        if inner_zips:
+            for z in inner_zips:
+                dst, new = place(z, system)
+                if new: placed.append(dst)
+            shutil.rmtree(work, ignore_errors=True); os.remove(path); return placed
+        dst, new = place(path, system); shutil.rmtree(work, ignore_errors=True)
+        return [dst] if new else []
+
+    # pack of per-game zips
+    for z in inner_zips:
+        if system in CD_CHD or system in RAW_DISC:
+            r = sort_path(z, system, j, hint_text); placed += r or []
+        else:
+            dst, new = place(z, system)               # cart games are fine zipped
+            if new: placed.append(dst)
+    if system in CD_CHD:
+        placed += convert_discs(loose, work, system)
+    else:
+        for f in loose:
+            e = os.path.splitext(f)[1].lower()
+            if e in (".txt", ".nfo", ".url", ".jpg", ".png", ".diz", ".html", ".md", ".pdf"): continue
+            dst, new = place(f, system)
+            if new: placed.append(dst)
+    shutil.rmtree(work, ignore_errors=True)
+    if os.path.exists(path): os.remove(path)
+    return placed
+
+def convert_discs(files, folder, system):
+    chdman = shutil.which("chdman"); out = []
+    descs = [f for f in files if f.lower().endswith((".cue", ".gdi"))] or \
+            [f for f in files if f.lower().endswith(".iso")]
+    used = set()
+    for dsc in sorted(descs):
+        base = os.path.splitext(os.path.basename(dsc))[0]
+        dst = os.path.join(ROMS, system, base + ".chd")
+        if os.path.exists(dst) or os.path.exists(os.path.join(ROMS, system, ".discs", base + ".chd")): continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        ok = False
+        if chdman:
+            r = subprocess.run([chdman, "createcd", "-i", dsc, "-o", dst + ".part", "-f"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            if r.returncode == 0: os.replace(dst + ".part", dst); ok = True; out.append(dst)
+            elif os.path.exists(dst + ".part"): os.remove(dst + ".part")
+        if not ok:                                   # chdman failed, just keep the raw files
+            d = os.path.join(ROMS, system, base); os.makedirs(d, exist_ok=True)
+            for f in [dsc] + cue_parts(dsc):
+                if os.path.exists(f): shutil.move(f, os.path.join(d, os.path.basename(f)))
+            out.append(d)
+        used.add(dsc); used.update(cue_parts(dsc))
+    for f in files:                                  # already chd etc.
+        if f in used or not os.path.exists(f): continue
+        if f.lower().endswith((".chd", ".pbp")):
+            dst, new = place(f, system)
+            if new: out.append(dst)
+    make_m3us(system, [p for p in out if p.endswith(".chd")])
+    return out
+
+# downloading
+def download(url, j):
+    # long timeout, and up to 3 retries that resume where it stopped
+    os.makedirs(WORK, exist_ok=True)
+    jd = os.path.join(WORK, f"dl{j['id']}-{int(time.time())}"); os.makedirs(jd, exist_ok=True)
+    name, dst, got, total, err = None, None, 0, 0, None
+    for attempt in range(4):
+        try:
+            headers = {"User-Agent": "Mozilla/5.0 RomDrop"}
+            if got and dst: headers["Range"] = f"bytes={got}-"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=300) as r:
+                if name is None:
+                    cd = r.headers.get("Content-Disposition", "")
+                    m = re.search(r"filename\*=UTF-8''([^;]+)", cd) or re.search(r'filename="?([^";]+)"?', cd)
+                    name = safe_name(m.group(1) if m else os.path.basename(urllib.parse.urlparse(r.geturl()).path))
+                    dst = os.path.join(jd, name)
+                resumed = got and r.status == 206
+                if not resumed: got = 0
+                total = (got + int(r.headers.get("Content-Length") or 0)) if r.headers.get("Content-Length") else total
+                last = 0
+                with open(dst + ".part", "ab" if resumed else "wb") as f:
+                    while True:
+                        b = r.read(8 << 20)
+                        if not b: break
+                        f.write(b); got += len(b)
+                        if time.time() - last > 1:
+                            last = time.time()
+                            pct = f"{got*100//total}% of {total/1e6:.0f} MB" if total else f"{got/1e6:.0f} MB"
+                            j["status"], j["detail"] = "downloading", pct + (f" (retry {attempt})" if attempt else "")
+            if total and got < total: raise IOError(f"connection closed at {got}/{total} bytes")
+            os.replace(dst + ".part", dst)
+            return dst, name
+        except urllib.error.HTTPError as x:
+            if 400 <= x.code < 500 and x.code not in (408, 429):
+                raise RuntimeError(f"the site said {x.code} {x.reason} - is the link still valid? "
+                                   "(links with an expiry time stop working after a while)")
+            err = x
+            j["status"], j["detail"] = "downloading", f"server problem ({x}); retrying..."
+            time.sleep(5 * (attempt + 1))
+        except Exception as x:
+            err = x
+            j["status"], j["detail"] = "downloading", f"connection problem ({x}); retrying..."
+            time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"download failed after retries: {err}")
+
+def worker():
+    while True:
+        j = work_q.get()
+        try:
+            if j["src"].startswith(("http://", "https://")):
+                setj(j, "downloading")
+                path, name = download(j["src"], j)
+                hint = urllib.parse.unquote(j["src"])
+            else:
+                path, name, hint = j["src"], os.path.basename(j["src"]), ""
+            setj(j, "sorting", name)
+            placed = sort_path(path, j["system"], j, hint)
+            if placed is None:
+                os.makedirs(UNSORTED, exist_ok=True)
+                if os.path.exists(path): shutil.move(path, os.path.join(UNSORTED, os.path.basename(path)))
+                setj(j, "needs a system", f"couldn't tell which console '{name}' is for - it's in "
+                     "romdrop/unsorted. Add it again with the system picked.")
+            elif not placed:
+                setj(j, "done", f"{name}: already had it, nothing new")
+            else:
+                systems = sorted({os.path.relpath(p, ROMS).split(os.sep)[0] for p in placed})
+                for sy in systems: make_m3us(sy)
+                setj(j, "done", f"{len(placed)} game(s) added to {', '.join(systems)}")
+                reload_es()
+        except Exception as x:
+            setj(j, "failed", str(x)[:300]); log(traceback.format_exc())
+        finally:
+            try:
+                for d in os.listdir(WORK):
+                    p = os.path.join(WORK, d)
+                    if os.path.isdir(p) and not os.listdir(p): os.rmdir(p)
+            except OSError:
+                pass
+            work_q.task_done()
+
+def watch_drop():
+    os.makedirs(DROP, exist_ok=True); sizes = {}
+    while True:
+        try:
+            for f in os.listdir(DROP):
+                p = os.path.join(DROP, f)
+                if f.startswith(".") or not os.path.isfile(p): continue
+                s = os.path.getsize(p)
+                if sizes.get(p) == s:                  # size hasn't changed, so the copy's done
+                    sizes.pop(p)
+                    os.makedirs(WORK, exist_ok=True)
+                    jd = os.path.join(WORK, f"drop-{int(time.time()*1000)}"); os.makedirs(jd, exist_ok=True)
+                    moved = os.path.join(jd, f)
+                    shutil.move(p, moved)
+                    j = new_job(moved, guess_from_names(f) or "auto"); j["src_label"] = f
+                else:
+                    sizes[p] = s
+        except Exception as x:
+            log("drop watcher: " + str(x))
+        time.sleep(10)
+
+# the web page
+PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RomDrop</title>
+<link rel="manifest" href="/manifest.json"><meta name="theme-color" content="#1c0b10">
+<link rel="apple-touch-icon" href="/icon-180.png"><link rel="icon" href="/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="RomDrop"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<style>
+:root{--bg:#1c0b10;--card:#2a1218;--ink:#f6e8d0;--mut:#b8949b;--acc:#ff4f7b;--ok:#7bd88f;--bad:#ff6b6b}
+body{background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif;margin:0;padding:16px;padding-top:max(16px,env(safe-area-inset-top));max-width:760px;margin:auto}
+h1{color:var(--acc);margin:.2em 0}.card{background:var(--card);border-radius:12px;padding:14px;margin:14px 0}
+textarea,select,button,input{width:100%;box-sizing:border-box;font:inherit;border-radius:8px;border:1px solid #5a2a35;background:#14070a;color:var(--ink);padding:10px}
+textarea{min-height:110px}button{background:var(--acc);color:#1c0b10;font-weight:700;border:0;margin-top:10px;cursor:pointer}
+.row{display:flex;gap:10px;align-items:baseline;border-top:1px solid #3a1a22;padding:8px 0}.row:first-child{border:0}
+.st{min-width:110px;font-weight:700}.done{color:var(--ok)}.failed,.needs{color:var(--bad)}.mut{color:var(--mut);font-size:.9em;word-break:break-all}
+</style></head><body><h1>RomDrop</h1><div class="mut">Paste direct download links, one per line</div>
+<form class="card" method="post" action="/add"><textarea name="urls" placeholder="https://..."></textarea>
+%PIN%<select name="system">%OPTIONS%</select><button>Download &amp; sort</button></form>
+<div class="card"><b>Activity</b>%JOBS%</div>
+<div class="mut">Or copy files into the <b>romdrop/drop</b> folder on the share; they're sorted the same way.</div>
+<script>setTimeout(()=>{if(!document.activeElement||document.activeElement.tagName!='TEXTAREA')location.reload()},4000)</script>
+</body></html>"""
+
+def systems_list():
+    try: return sorted(d for d in os.listdir(ROMS) if os.path.isdir(os.path.join(ROMS, d)))
+    except OSError: return []
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _send(self, body, code=200, ctype="text/html; charset=utf-8"):
+        b = body.encode(); self.send_response(code); self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        if self.path == "/manifest.json":
+            return self._send(json.dumps({
+                "name": "RomDrop", "short_name": "RomDrop", "start_url": "/", "scope": "/",
+                "display": "standalone", "background_color": "#1c0b10", "theme_color": "#1c0b10",
+                "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+                          {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}]}),
+                ctype="application/manifest+json")
+        m = re.fullmatch(r"/icon-(180|192|512)\.png", self.path)
+        if m:
+            try:
+                b = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f"icon-{m.group(1)}.png"), "rb").read()
+            except OSError:
+                self.send_response(404); self.end_headers(); return
+            self.send_response(200); self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(b))); self.send_header("Cache-Control", "max-age=86400")
+            self.end_headers(); self.wfile.write(b); return
+        if self.path.startswith("/status"):
+            with jobs_lock: return self._send(json.dumps(jobs[-50:]), ctype="application/json")
+        opts = '<option value="auto">Auto-detect system</option>' + "".join(
+            f'<option value="{html.escape(s)}">{html.escape(s)}</option>' for s in systems_list())
+        with jobs_lock: js = list(reversed(jobs[-30:]))
+        rows = "".join(
+            f'<div class="row"><span class="st {html.escape(j["status"].split()[0])}">{html.escape(j["status"])}</span>'
+            f'<span>{html.escape(j.get("src_label") or os.path.basename(urllib.parse.unquote(j["src"])) or j["src"])}'
+            f'<br><span class="mut">{html.escape(j["detail"])}</span></span></div>' for j in js) or \
+            '<div class="mut">Nothing yet.</div>'
+        pin = ('<input name="pin" type="password" inputmode="numeric" placeholder="PIN" '
+               'style="margin-bottom:10px">') if PIN else ""
+        self._send(PAGE.replace("%OPTIONS%", opts).replace("%JOBS%", rows).replace("%PIN%", pin))
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        form = urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace"))
+        if PIN and (form.get("pin") or [""])[0].strip() != PIN:
+            return self._send("<p style='font:18px sans-serif'>Wrong PIN. <a href='/'>Back</a></p>", 403)
+        system = (form.get("system") or ["auto"])[0]
+        if system != "auto" and system not in systems_list(): system = "auto"
+        for u in (form.get("urls") or [""])[0].split():
+            if u.startswith(("http://", "https://")): new_job(u.strip(), system)
+        self.send_response(303); self.send_header("Location", "/"); self.end_headers()
+
+def main():
+    for d in (BASE, WORK, DROP, UNSORTED): os.makedirs(d, exist_ok=True)
+    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=watch_drop, daemon=True).start()
+    log(f"RomDrop listening on port {PORT}")
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+
+if __name__ == "__main__":
+    main()

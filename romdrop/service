@@ -1,0 +1,17 @@
+#!/bin/bash
+# starts RomDrop at boot. settings go in /userdata/system/romdrop/romdrop.conf (e.g. ROMDROP_PIN=1234)
+CONF=/userdata/system/romdrop/romdrop.conf
+case "$1" in
+    start)
+        pkill -f /userdata/system/romdrop/romdrop.py 2>/dev/null
+        [ -f "$CONF" ] && set -a && . "$CONF" && set +a
+        nohup python3 /userdata/system/romdrop/romdrop.py > /dev/null 2>&1 &
+        ;;
+    stop)
+        pkill -f /userdata/system/romdrop/romdrop.py 2>/dev/null
+        ;;
+    status)
+        pgrep -f /userdata/system/romdrop/romdrop.py > /dev/null && echo running || echo stopped
+        ;;
+esac
+exit 0
