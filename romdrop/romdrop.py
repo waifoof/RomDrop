@@ -292,6 +292,7 @@ def download(url, j):
     # long timeout, and up to 3 retries that resume where it stopped
     os.makedirs(WORK, exist_ok=True)
     jd = os.path.join(WORK, f"dl{j['id']}-{int(time.time())}"); os.makedirs(jd, exist_ok=True)
+    j["dir"] = jd
     name, dst, got, total, err = None, None, 0, 0, None
     for attempt in range(4):
         try:
@@ -343,6 +344,7 @@ def worker():
                 hint = urllib.parse.unquote(j["src"])
             else:
                 path, name, hint = j["src"], os.path.basename(j["src"]), ""
+                j["dir"] = os.path.dirname(path)
             setj(j, "sorting", name)
             placed = sort_path(path, j["system"], j, hint)
             if placed is None:
@@ -360,6 +362,11 @@ def worker():
         except Exception as x:
             setj(j, "failed", str(x)[:300]); log(traceback.format_exc())
         finally:
+            # clear out this job's download/unpack folder whatever happened
+            # (anything worth keeping has already been filed, or moved to unsorted)
+            d = j.get("dir")
+            if d and os.path.realpath(d).startswith(os.path.realpath(WORK) + os.sep):
+                shutil.rmtree(d, ignore_errors=True)
             try:
                 for d in os.listdir(WORK):
                     p = os.path.join(WORK, d)
