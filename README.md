@@ -11,9 +11,10 @@ RomDrop runs on your Batocera machine and gives you a little web page on your ho
 - Cartridge games go straight into the right folder. If you've got a pack of zips inside a zip, it unpacks that too.
 - Disc games (cue/bin, gdi, iso) get converted to CHD so they take up less space. Multi-disc games end up as one entry with an .m3u, even if every disc was a separate link or you add the last disc a week later.
 - Arcade and Neo Geo zips are left alone, because unzipping those breaks them.
-- It guesses the system from the file type or from names like "PS1", "Saturn" or "Mega Drive" in the link. If it can't tell (PS1 vs Saturn cue/bin files look identical), it parks the file in `romdrop/unsorted` and you just add it again with the system picked from the dropdown.
+- It guesses the system from the file type, from a `platform=` bit in the link, or from names like "PS1", "Saturn" or "Mega Drive". If it can't tell (PS1 vs Saturn cue/bin files look identical), it parks the file in `romdrop/unsorted`. Just drag it into `romdrop/drop/<system>` and it gets filed - no need to find the link again.
 - Slow or flaky downloads get retried and pick up where they left off. Stuff you already have gets skipped.
 - There's also a drop folder on the network share. Copy files into `romdrop/drop` from your PC and they get sorted the same way.
+  If you want to pick the system yourself, put them in `romdrop/drop/<system>` instead (e.g. `romdrop/drop/pcfx`).
 - You can stick it on your phone's home screen and it behaves like an app.
 
 Please only use it for files you're actually allowed to download, like your own backups, homebrew, or patches for games you own. RomDrop doesn't come with or link to any games.

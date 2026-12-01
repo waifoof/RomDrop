@@ -61,6 +61,28 @@ NAMES = {
     "atari 2600": "atari2600", "atari 7800": "atari7800", "atari lynx": "lynx", "jaguar": "jaguar",
     "wonderswan color": "wswanc", "wonderswan": "wswan", "virtual boy": "virtualboy",
     "3do": "3do", "triforce": "triforce", "xbox 360": "xbox360", "xbox": "xbox", "commodore 64": "c64",
+    "pc fx": "pcfx", "pcfx": "pcfx", "supergrafx": "supergrafx", "tg16": "pcengine", "tg 16": "pcengine",
+    "tgcd": "pcenginecd", "pce cd": "pcenginecd", "pcecd": "pcenginecd", "turbo cd": "pcenginecd",
+    "pc engine duo": "pcenginecd", "turbografx 16": "pcengine",
+    "ps1 iso": "psx", "psx iso": "psx", "ps2 iso": "ps2", "psp iso": "psp", "ps3": "ps3", "vita": "psvita",
+    "sega master system": "mastersystem", "sega game gear": "gamegear",
+    "sega genesis": "megadrive", "sega mega drive": "megadrive", "sega 32x": "sega32x",
+    "sega saturn": "saturn", "sega dreamcast": "dreamcast", "sg 1000": "sg1000",
+    "sega pico": "pico", "neogeo cd": "neogeocd", "neocd": "neogeocd", "ngcd": "neogeocd",
+    "neo geo pocket colour": "ngpc", "ngpc": "ngpc", "ngp": "ngp",
+    "nintendo 64dd": "n64dd", "64dd": "n64dd", "famicom disk system": "fds", "fds": "fds",
+    "super game boy": "sgb", "satellaview": "satellaview", "virtualboy": "virtualboy", "pokemon mini": "pokemini",
+    "nintendo wii": "wii", "wii u": "wiiu", "nintendo switch": "switch",
+    "atari 5200": "atari5200", "atari 800": "atari800", "atari st": "atarist", "atari jaguar": "jaguar",
+    "jaguar cd": "jaguarcd", "lynx": "lynx", "colecovision": "colecovision", "intellivision": "intellivision",
+    "vectrex": "vectrex", "odyssey 2": "odyssey2", "videopac": "odyssey2",
+    "amiga cd32": "amigacd32", "cd32": "amigacd32", "amiga": "amiga500", "cdtv": "amigacdtv",
+    "philips cd i": "cdi", "cdi": "cdi", "msx2": "msx2", "msx": "msx1",
+    "x68000": "x68000", "sharp x68000": "x68000", "fm towns": "fmtowns", "pc 98": "pc98", "pc98": "pc98",
+    "pc 88": "pc88", "zx spectrum": "zxspectrum", "amstrad cpc": "amstradcpc",
+    "wonderswan colour": "wswanc", "wsc": "wswanc", "game com": "gamecom", "ms dos": "dos",
+    "scummvm": "scummvm", "naomi 2": "naomi2", "sega model 2": "model2", "sega model 3": "model3",
+    "cps1": "fbneo", "cps2": "fbneo", "cps3": "fbneo", "fbneo": "fbneo", "final burn": "fbneo",
 }
 ARCHIVES = (".zip", ".7z", ".rar")
 DISC_RE = re.compile(r"\s*[(\[](?:disc|disk|cd)\s*([0-9]+|[a-d])\b[^)\]]*[)\]]", re.I)
@@ -91,7 +113,14 @@ def setj(j, status, detail=""):
 
 # helpers
 def guess_from_names(*texts):
-    t = " ".join(texts).lower().replace("_", " ").replace("%20", " ")
+    # a link that says platform=... / system=... outright wins
+    for txt in texts:
+        m = re.search(r"[?&](?:platform|system|console|plat)=([^&#]+)", txt or "", re.I)
+        if m:
+            got = guess_from_names(m.group(1).replace("-iso", "").replace("_iso", ""))
+            if got: return got
+    t = urllib.parse.unquote(" ".join(texts)).lower()
+    t = re.sub(r"[_\-+.=&/?]+", " ", t)
     for key in sorted(NAMES, key=len, reverse=True):
         if re.search(r"(?<![a-z0-9])" + re.escape(key) + r"(?![a-z0-9])", t):
             return NAMES[key]
@@ -351,7 +380,7 @@ def worker():
                 os.makedirs(UNSORTED, exist_ok=True)
                 if os.path.exists(path): shutil.move(path, os.path.join(UNSORTED, os.path.basename(path)))
                 setj(j, "needs a system", f"couldn't tell which console '{name}' is for - it's in "
-                     "romdrop/unsorted. Add it again with the system picked.")
+                     "romdrop/unsorted. Drag it into romdrop/drop/<system> to file it.")
             elif not placed:
                 setj(j, "done", f"{name}: already had it, nothing new")
             else:
@@ -376,12 +405,26 @@ def worker():
             work_q.task_done()
 
 def watch_drop():
+    """drop/<file> is auto-detected; drop/<system>/<file> goes to that system
+    (handy for things in unsorted - just drag them into drop/pcfx etc.)"""
     os.makedirs(DROP, exist_ok=True); sizes = {}
     while True:
         try:
+            systems = set(systems_list())
+            for sub in systems:                         # make a folder per system so it's easy to find
+                if not os.path.isdir(os.path.join(DROP, sub)):
+                    try: os.makedirs(os.path.join(DROP, sub))
+                    except OSError: pass
+            found = []
             for f in os.listdir(DROP):
                 p = os.path.join(DROP, f)
-                if f.startswith(".") or not os.path.isfile(p): continue
+                if f.startswith("."): continue
+                if os.path.isfile(p): found.append((p, f, None))
+                elif os.path.isdir(p) and f in systems:
+                    for g in os.listdir(p):
+                        q = os.path.join(p, g)
+                        if not g.startswith(".") and os.path.isfile(q): found.append((q, g, f))
+            for p, f, sysname in found:
                 s = os.path.getsize(p)
                 if sizes.get(p) == s:                  # size hasn't changed, so the copy's done
                     sizes.pop(p)
@@ -389,7 +432,7 @@ def watch_drop():
                     jd = os.path.join(WORK, f"drop-{int(time.time()*1000)}"); os.makedirs(jd, exist_ok=True)
                     moved = os.path.join(jd, f)
                     shutil.move(p, moved)
-                    j = new_job(moved, guess_from_names(f) or "auto"); j["src_label"] = f
+                    j = new_job(moved, sysname or guess_from_names(f) or "auto"); j["src_label"] = f
                 else:
                     sizes[p] = s
         except Exception as x:
@@ -415,7 +458,7 @@ textarea{min-height:110px}button{background:var(--acc);color:#1c0b10;font-weight
 <form class="card" method="post" action="/add"><textarea name="urls" placeholder="https://..."></textarea>
 %PIN%<select name="system">%OPTIONS%</select><button>Download &amp; sort</button></form>
 <div class="card"><b>Activity</b>%JOBS%</div>
-<div class="mut">Or copy files into the <b>romdrop/drop</b> folder on the share; they're sorted the same way.</div>
+<div class="mut">Or copy files into <b>romdrop/drop</b> on the share (or <b>romdrop/drop/&lt;system&gt;</b> to choose the system).</div>
 <script>setTimeout(()=>{if(!document.activeElement||document.activeElement.tagName!='TEXTAREA')location.reload()},4000)</script>
 </body></html>"""
 
