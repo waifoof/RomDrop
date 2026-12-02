@@ -524,9 +524,33 @@ textarea{min-height:110px}button{background:var(--acc);color:#1c0b10;font-weight
 </style></head><body><h1>RomDrop</h1><div class="mut">Paste direct download links, one per line</div>
 <form class="card" method="post" action="/add"><textarea name="urls" placeholder="https://..."></textarea>
 %PIN%<select name="system">%OPTIONS%</select><button>Download &amp; sort</button></form>
+<div class="card"><b>Or upload files from this device</b>
+<input type="file" id="files" multiple style="margin:10px 0">
+<button type="button" onclick="up()">Upload &amp; sort</button><div id="upmsg" class="mut" style="margin-top:8px"></div></div>
 <div class="card"><b>Activity</b>%JOBS%</div>
 <div class="mut">Or copy files into <b>romdrop/drop</b> on the share (or <b>romdrop/drop/&lt;system&gt;</b> to choose the system).</div>
-<script>setTimeout(()=>{if(!document.activeElement||document.activeElement.tagName!='TEXTAREA')location.reload()},4000)</script>
+<script>
+var busy=false;
+function picking(){var f=document.getElementById('files');return f&&f.files&&f.files.length>0}
+setInterval(function(){var a=document.activeElement;
+  if(!busy&&!picking()&&!(a&&a.tagName=='TEXTAREA'))location.reload()},4000);
+function up(){
+  var fs=document.getElementById('files').files, msg=document.getElementById('upmsg');
+  if(!fs.length){msg.textContent='Pick a file first.';return}
+  var sys=document.querySelector('select[name=system]').value;
+  var pin=document.querySelector('input[name=pin]'); pin=pin?pin.value:'';
+  busy=true; var i=0;
+  (function next(){
+    if(i>=fs.length){msg.textContent='Uploaded - sorting now.';busy=false;document.getElementById('files').value='';setTimeout(function(){location.reload()},800);return}
+    var f=fs[i], x=new XMLHttpRequest();
+    x.open('PUT','/upload?name='+encodeURIComponent(f.name)+'&system='+encodeURIComponent(sys)+'&pin='+encodeURIComponent(pin));
+    x.upload.onprogress=function(e){if(e.lengthComputable)msg.textContent='Uploading '+f.name+' ('+(i+1)+'/'+fs.length+'): '+Math.floor(e.loaded*100/e.total)+'%'};
+    x.onload=function(){if(x.status==200){i++;next()}else{msg.textContent='Upload failed: '+x.responseText;busy=false}};
+    x.onerror=function(){msg.textContent='Upload failed - connection dropped.';busy=false};
+    x.send(f);
+  })();
+}
+</script>
 </body></html>"""
 
 def systems_list():
@@ -572,6 +596,33 @@ class H(BaseHTTPRequestHandler):
         pin = ('<input name="pin" type="password" inputmode="numeric" placeholder="PIN" '
                'style="margin-bottom:10px">') if PIN else ""
         self._send(PAGE.replace("%OPTIONS%", opts).replace("%JOBS%", rows).replace("%PIN%", pin))
+    def do_PUT(self):
+        if not self.path.startswith("/upload"):
+            return self._send("not found", 404, "text/plain")
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if PIN and (q.get("pin") or [""])[0].strip() != PIN:
+            return self._send("wrong PIN", 403, "text/plain")
+        name = safe_name((q.get("name") or ["upload.bin"])[0])
+        system = (q.get("system") or ["auto"])[0]
+        if system != "auto" and system not in systems_list(): system = "auto"
+        n = int(self.headers.get("Content-Length") or 0)
+        jd = os.path.join(WORK, f"up-{int(time.time()*1000)}"); os.makedirs(jd, exist_ok=True)
+        dst = os.path.join(jd, name)
+        try:
+            with open(dst + ".part", "wb") as f:
+                left = n
+                while left > 0:
+                    b = self.rfile.read(min(8 << 20, left))
+                    if not b: raise IOError("upload cut off")
+                    f.write(b); left -= len(b)
+            os.replace(dst + ".part", dst)
+        except Exception as x:
+            shutil.rmtree(jd, ignore_errors=True)
+            return self._send(f"upload failed: {x}", 500, "text/plain")
+        j = new_job(dst, system); j["src_label"] = name
+        log(f"[{j['id']}] uploaded from a browser: {name} ({n/1e6:.0f} MB)")
+        return self._send("ok", 200, "text/plain")
+
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         form = urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace"))
