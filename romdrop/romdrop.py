@@ -211,6 +211,59 @@ def make_m3us(system, _ignored=None):
             m.write("".join(".discs/" + d + "\n" for d in discs))
         log(f"playlist: {system}/{t}.m3u ({len(discs)} discs)")
 
+TAG_RE = re.compile(r"\(([^()]*)\)|\[([^\[\]]*)\]")
+KEEP_TAG = re.compile(r"transl|t[-+]\s?[a-z]{2}|english|hack|patch|unlock|redux|proto|beta|demo|sample|"
+                      r"undub|uncensor|retrans|by\b|conversion|fix", re.I)
+
+def game_key(filename):
+    """Same game = same title + same 'special' tags (translation/hack/proto...) + same disc.
+    Region, revision, [!] etc. are ignored, so (USA) and (U) [!] count as one game."""
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    if stem.lower().endswith((".tar",)): stem = stem[:-4]
+    title = TAG_RE.sub(" ", stem)
+    m = re.match(r"^(.*?),\s*(the|a|an)\b(.*)$", title.strip(), re.I)
+    if m: title = f"{m.group(2)} {m.group(1)}{m.group(3)}"
+    t = re.sub(r"^the\s+", "", title.lower().replace("&", " and ").strip())
+    t = re.sub(r"[^a-z0-9]", "", t)
+    special, disc = [], None
+    for a, b in TAG_RE.findall(stem):
+        tag = (a or b).strip()
+        d = re.search(r"\b(?:disc|disk|cd)\s*([0-9]+|[a-d])\b", tag, re.I)
+        if d: disc = d.group(1).lower(); continue
+        if KEEP_TAG.search(tag): special.append(re.sub(r"[^a-z]", "", tag.lower().split(" by ")[0])[:24])
+    return (t, tuple(sorted(special)), disc) if t else None
+
+def peek(archive):
+    """File names inside an archive, without unpacking it."""
+    try:
+        if archive.lower().endswith(".zip"):
+            with zipfile.ZipFile(archive) as z: return z.namelist()
+        exe = shutil.which("7z") or shutil.which("7za") or shutil.which("7zr")
+        if exe and archive.lower().endswith((".7z", ".rar")):
+            r = subprocess.run([exe, "l", "-slt", archive], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            return [l[7:] for l in r.stdout.splitlines() if l.startswith("Path = ")][1:]
+    except Exception:
+        pass
+    return []
+
+def find_copies(system, filename):
+    """Existing games in this system that look like the same game."""
+    key = game_key(filename)
+    if not key or not system: return []
+    root = os.path.join(ROMS, system); out = []
+    for folder in (root, os.path.join(root, ".discs")):
+        try: names = os.listdir(folder)
+        except OSError: continue
+        for f in names:
+            if f.startswith(".") or f == "gamelist.xml" or f.lower().endswith((".txt", ".xml", ".cfg", ".png", ".jpg")):
+                continue
+            k = game_key(f)
+            if not k: continue
+            if key[2] is None and k[2] is not None:          # incoming single disc vs a multi-disc game
+                k = (k[0], k[1], None)
+            if k == key: out.append(f)
+    return sorted(set(out))
+
 def reload_es():
     try: urllib.request.urlopen("http://127.0.0.1:1234/reloadgames", timeout=10).read()
     except Exception: pass
@@ -367,13 +420,25 @@ def worker():
     while True:
         j = work_q.get()
         try:
-            if j["src"].startswith(("http://", "https://")):
+            if j.get("pending"):                              # "Add anyway" - already downloaded
+                path, name, hint = j.pop("pending")
+            elif j["src"].startswith(("http://", "https://")):
                 setj(j, "downloading")
                 path, name = download(j["src"], j)
                 hint = urllib.parse.unquote(j["src"])
             else:
                 path, name, hint = j["src"], os.path.basename(j["src"]), ""
                 j["dir"] = os.path.dirname(path)
+            if not j.get("force"):
+                sysg = j["system"] if j["system"] not in ("", "auto") else \
+                       (guess_from_names(hint, name) or guess_from_files([name]) or
+                        guess_from_names(" ".join(peek(path))) or guess_from_files(peek(path)))
+                copies = find_copies(sysg, name)
+                if copies:
+                    j["pending"] = (path, name, hint)
+                    setj(j, "already have it?", f"{sysg} already has: " + ", ".join(copies[:3]) +
+                         (f" (+{len(copies)-3} more)" if len(copies) > 3 else ""))
+                    continue                                  # wait for Add anyway / Skip
             setj(j, "sorting", name)
             placed = sort_path(path, j["system"], j, hint)
             if placed is None:
@@ -394,6 +459,7 @@ def worker():
             # clear out this job's download/unpack folder whatever happened
             # (anything worth keeping has already been filed, or moved to unsorted)
             d = j.get("dir")
+            if j.get("pending"): d = None                     # keep the file while we wait for an answer
             if d and os.path.realpath(d).startswith(os.path.realpath(WORK) + os.sep):
                 shutil.rmtree(d, ignore_errors=True)
             try:
@@ -453,7 +519,8 @@ h1{color:var(--acc);margin:.2em 0}.card{background:var(--card);border-radius:12p
 textarea,select,button,input{width:100%;box-sizing:border-box;font:inherit;border-radius:8px;border:1px solid #5a2a35;background:#14070a;color:var(--ink);padding:10px}
 textarea{min-height:110px}button{background:var(--acc);color:#1c0b10;font-weight:700;border:0;margin-top:10px;cursor:pointer}
 .row{display:flex;gap:10px;align-items:baseline;border-top:1px solid #3a1a22;padding:8px 0}.row:first-child{border:0}
-.st{min-width:110px;font-weight:700}.done{color:var(--ok)}.failed,.needs{color:var(--bad)}.mut{color:var(--mut);font-size:.9em;word-break:break-all}
+.st{min-width:110px;font-weight:700}.already{color:#ffc857}
+.ask{display:flex;gap:8px;margin-top:8px}.ask button{margin:0;padding:8px}.ask .skip{background:#3a1a22;color:var(--ink)}.done{color:var(--ok)}.failed,.needs{color:var(--bad)}.mut{color:var(--mut);font-size:.9em;word-break:break-all}
 </style></head><body><h1>RomDrop</h1><div class="mut">Paste direct download links, one per line</div>
 <form class="card" method="post" action="/add"><textarea name="urls" placeholder="https://..."></textarea>
 %PIN%<select name="system">%OPTIONS%</select><button>Download &amp; sort</button></form>
@@ -496,7 +563,11 @@ class H(BaseHTTPRequestHandler):
         rows = "".join(
             f'<div class="row"><span class="st {html.escape(j["status"].split()[0])}">{html.escape(j["status"])}</span>'
             f'<span>{html.escape(j.get("src_label") or os.path.basename(urllib.parse.unquote(j["src"])) or j["src"])}'
-            f'<br><span class="mut">{html.escape(j["detail"])}</span></span></div>' for j in js) or \
+            f'<br><span class="mut">{html.escape(j["detail"])}</span>'
+            + (f'<form method="post" action="/resolve" class="ask"><input type="hidden" name="id" value="{j["id"]}">'
+               f'<button name="do" value="add">Add anyway</button><button name="do" value="skip" class="skip">Skip</button></form>'
+               if j.get("pending") else "")
+            + '</span></div>' for j in js) or \
             '<div class="mut">Nothing yet.</div>'
         pin = ('<input name="pin" type="password" inputmode="numeric" placeholder="PIN" '
                'style="margin-bottom:10px">') if PIN else ""
@@ -504,6 +575,17 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         form = urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace"))
+        if self.path.startswith("/resolve"):
+            jid, do = (form.get("id") or ["0"])[0], (form.get("do") or [""])[0]
+            with jobs_lock: j = next((x for x in jobs if str(x["id"]) == jid and x.get("pending")), None)
+            if j and do == "add":
+                j["force"] = True; setj(j, "queued", "adding anyway"); work_q.put(j)
+            elif j and do == "skip":
+                path = j.pop("pending")[0]
+                d = j.get("dir") or os.path.dirname(path)
+                if os.path.realpath(d).startswith(os.path.realpath(WORK) + os.sep): shutil.rmtree(d, ignore_errors=True)
+                setj(j, "skipped", "kept the copy you already had")
+            self.send_response(303); self.send_header("Location", "/"); self.end_headers(); return
         if PIN and (form.get("pin") or [""])[0].strip() != PIN:
             return self._send("<p style='font:18px sans-serif'>Wrong PIN. <a href='/'>Back</a></p>", 403)
         system = (form.get("system") or ["auto"])[0]

@@ -12,7 +12,8 @@ It runs on the Batocera box itself and gives you a little page on your home wifi
 - Disc games (cue/bin, gdi, iso) get turned into CHD so they're smaller. Multi disc games end up as one entry with an m3u, even if every disc was its own link or you grab the last disc a week later.
 - Arcade and Neo Geo zips get left alone cause unzipping those breaks them.
 - It works out the system from the file type, the `platform=` bit in the link if there is one, or names like PS1, Saturn, Mega Drive etc. If it can't tell (PS1 and Saturn cue/bins look the same) it chucks it in `romdrop/unsorted`. Just drag it into `romdrop/drop/<system>` and it'll sort it, no need to find the link again.
-- If a download is slow or drops out it retries and picks up where it left off. Stuff you've already got gets skipped.
+- If a download is slow or drops out it retries and picks up where it left off.
+- If you've already got the game it'll ask you first, even if it's named a bit different like (U) [!] vs (USA). Just hit Add anyway or Skip. Translations and hacks don't count as the same game.
 - There's a drop folder on the share too. Copy stuff into `romdrop/drop` from your pc and it gets sorted the same way. Want to pick the system yourself? Use `romdrop/drop/<system>` instead, like `romdrop/drop/pcfx`.
 - You can put it on your phone's home screen and it works like an app.
 
