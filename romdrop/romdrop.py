@@ -85,7 +85,7 @@ NAMES = {
     "cps1": "fbneo", "cps2": "fbneo", "cps3": "fbneo", "fbneo": "fbneo", "final burn": "fbneo",
 }
 ARCHIVES = (".zip", ".7z", ".rar")
-DISC_RE = re.compile(r"\s*[(\[](?:disc|disk|cd)\s*([0-9]+|[a-d])\b[^)\]]*[)\]]", re.I)
+DISC_RE = re.compile(r"\s*[(\[{](?:disc|disk|cd)\s*([0-9]+|[a-d])\b[^)\]}]*[)\]}]", re.I)
 DISC_EXTS = (".chd", ".rvz", ".iso", ".cso", ".gcm", ".pbp", ".gdi", ".cdi")
 
 # jobs + logging
