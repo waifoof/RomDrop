@@ -17,6 +17,7 @@ It runs on the Batocera box itself and gives you a little page on your home wifi
 - Got the file on your phone already? Hit Choose Files on the page and upload it straight to the box. You can do a few at once.
 - There's a drop folder on the share too. Copy stuff into `romdrop/drop` from your pc and it gets sorted the same way. Want to pick the system yourself? Use `romdrop/drop/<system>` instead, like `romdrop/drop/pcfx`.
 - You can put it on your phone's home screen and it works like an app.
+- There's a Remote bit at the bottom too. Touchpad for the mouse (drag to move, tap to click, two fingers to scroll), Esc/Enter/arrows, a box to type stuff, and buttons to refresh the games, restart the menu or reboot. Handy for wine popups and stuff when you've got no keyboard.
 
 Only use it for stuff you're actually allowed to download. Your own backups, homebrew, patches for games you own, that kind of thing. It doesn't come with any games and doesn't link to any.
 
@@ -39,7 +40,7 @@ When it's done it'll tell you the address, something like `http://192.168.1.70:8
 You don't need to touch anything. But if you want to, make a file at `/userdata/system/romdrop/romdrop.conf` with whatever you want from this and reboot (or run `batocera-services restart romdrop`):
 
 ```sh
-ROMDROP_PIN=1234        # makes it ask for a pin before it takes a link
+ROMDROP_PIN=1234        # makes it ask for a pin before it takes a link or does anything with the remote
 ROMDROP_PORT=8088       # what port the page is on
 ROMDROP_ROMS=/userdata/roms
 ROMDROP_BASE=/userdata/romdrop

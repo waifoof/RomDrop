@@ -91,6 +91,7 @@ DISC_EXTS = (".chd", ".rvz", ".iso", ".cso", ".gcm", ".pbp", ".gdi", ".cdi")
 # jobs + logging
 jobs = []            # list of dicts shown on the page
 jobs_lock = threading.Lock()
+last_remote = [""]
 work_q = queue.Queue()
 
 def log(msg):
@@ -264,19 +265,85 @@ def find_copies(system, filename):
             if k == key: out.append(f)
     return sorted(set(out))
 
+GUI_ENV = dict(os.environ, DISPLAY=":0", WAYLAND_DISPLAY="wayland-0", XDG_RUNTIME_DIR="/var/run")
+_vdev = [None]
+def vdev():
+    # a virtual keyboard + mouse on the box, works in every app (wine games too)
+    if _vdev[0] is None:
+        from evdev import UInput, ecodes as e
+        keys = [c for n, c in e.ecodes.items() if n.startswith("KEY_") and isinstance(c, int) and c < 249]
+        _vdev[0] = UInput({e.EV_KEY: sorted(set(keys)) + [e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE],
+                           e.EV_REL: [e.REL_X, e.REL_Y, e.REL_WHEEL, e.REL_HWHEEL]}, name="romdrop-remote")
+        time.sleep(0.3)                                   # give the desktop a moment to notice it
+    return _vdev[0]
+
+KEYS = {"esc": ["KEY_ESC"], "enter": ["KEY_ENTER"], "up": ["KEY_UP"], "down": ["KEY_DOWN"],
+        "left": ["KEY_LEFT"], "right": ["KEY_RIGHT"], "tab": ["KEY_TAB"], "space": ["KEY_SPACE"],
+        "backspace": ["KEY_BACKSPACE"], "alttab": ["KEY_LEFTALT", "KEY_TAB"], "altf4": ["KEY_LEFTALT", "KEY_F4"]}
+CHARS = {" ": "SPACE", "-": "MINUS", "=": "EQUAL", "[": "LEFTBRACE", "]": "RIGHTBRACE", ";": "SEMICOLON",
+         "'": "APOSTROPHE", "`": "GRAVE", "\\": "BACKSLASH", ",": "COMMA", ".": "DOT", "/": "SLASH"}
+SHIFTED = {"!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+           "_": "-", "+": "=", "{": "[", "}": "]", ":": ";", '"': "'", "~": "`", "|": "\\", "<": ",", ">": ".", "?": "/"}
+
+def _combo(names):
+    from evdev import ecodes as e
+    ui = vdev(); codes = [e.ecodes[n] for n in names]
+    for c in codes: ui.write(e.EV_KEY, c, 1)
+    ui.syn()
+    for c in reversed(codes): ui.write(e.EV_KEY, c, 0)
+    ui.syn(); time.sleep(0.02)
+
+def press(key=None, text=None):
+    try:
+        if text is not None:
+            for ch in text:
+                shift = ch.isupper() or ch in SHIFTED
+                base = SHIFTED.get(ch, ch.lower())
+                name = "KEY_" + (CHARS.get(base) or base.upper())
+                _combo((["KEY_LEFTSHIFT"] if shift else []) + [name])
+        else:
+            _combo(KEYS[key])
+        return True, "virtual keyboard"
+    except Exception as x:                               # fall back to desktop tools
+        xd, wt = shutil.which("xdotool"), shutil.which("wtype")
+        names = {"esc": "Escape", "enter": "Return", "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+                 "tab": "Tab", "space": "space", "backspace": "BackSpace", "alttab": "alt+Tab", "altf4": "alt+F4"}
+        tries = []
+        if text is not None:
+            if xd: tries.append([xd, "type", "--delay", "40", text])
+            if wt: tries.append([wt, text])
+        else:
+            if xd: tries.append([xd, "key", names[key]])
+            if wt and "+" not in names[key]: tries.append([wt, "-k", names[key]])
+        for cmd in tries:
+            if subprocess.run(cmd, env=GUI_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                return True, os.path.basename(cmd[0])
+        return False, f"couldn't press keys ({x})"
+
+def mouse(dx=0, dy=0, click=None, wheel=0):
+    from evdev import ecodes as e
+    ui = vdev()
+    if dx or dy:
+        ui.write(e.EV_REL, e.REL_X, int(dx)); ui.write(e.EV_REL, e.REL_Y, int(dy))
+    if wheel: ui.write(e.EV_REL, e.REL_WHEEL, int(wheel))
+    ui.syn()
+    if click in ("left", "right", "middle"):
+        b = {"left": e.BTN_LEFT, "right": e.BTN_RIGHT, "middle": e.BTN_MIDDLE}[click]
+        ui.write(e.EV_KEY, b, 1); ui.syn(); time.sleep(0.03); ui.write(e.EV_KEY, b, 0); ui.syn()
+
 def reload_es():
     try: urllib.request.urlopen("http://127.0.0.1:1234/reloadgames", timeout=10).read()
     except Exception: pass
 
 # sorting
 def sort_path(path, system_hint, j, hint_text=""):
-    # returns the files it placed, or None if it couldn't work out the system
+    """path: a downloaded/dropped file. Returns list of placed files."""
     name = os.path.basename(path); ext = os.path.splitext(name)[1].lower()
     system = system_hint if system_hint and system_hint != "auto" else None
     placed = []
     if not system: system = guess_from_names(hint_text, name)
 
-    # arcade sets have to stay zipped
+    # arcade: never unzip
     if ext == ".zip" and system in ARCADE:
         dst, new = place(path, system); return [dst] if new else []
 
@@ -300,7 +367,7 @@ def sort_path(path, system_hint, j, hint_text=""):
     loose = [f for f in files if not f.lower().endswith(ARCHIVES)]
 
     if not system:
-        # zip full of zips with no clue what it is - try each one
+        # one level of nesting with nothing recognisable: try the inner archives one by one
         if inner_zips and not loose:
             out = []
             for z in inner_zips:
@@ -311,7 +378,7 @@ def sort_path(path, system_hint, j, hint_text=""):
         shutil.rmtree(work, ignore_errors=True); return None
 
     if system in ARCADE:
-        # pack of arcade sets - keep each one zipped
+        # a pack of arcade sets: keep each set zipped
         if inner_zips:
             for z in inner_zips:
                 dst, new = place(z, system)
@@ -320,12 +387,12 @@ def sort_path(path, system_hint, j, hint_text=""):
         dst, new = place(path, system); shutil.rmtree(work, ignore_errors=True)
         return [dst] if new else []
 
-    # pack of per-game zips
+    # nested packs (collection of per-game zips)
     for z in inner_zips:
         if system in CD_CHD or system in RAW_DISC:
             r = sort_path(z, system, j, hint_text); placed += r or []
         else:
-            dst, new = place(z, system)               # cart games are fine zipped
+            dst, new = place(z, system)               # cartridge games stay zipped
             if new: placed.append(dst)
     if system in CD_CHD:
         placed += convert_discs(loose, work, system)
@@ -355,13 +422,13 @@ def convert_discs(files, folder, system):
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             if r.returncode == 0: os.replace(dst + ".part", dst); ok = True; out.append(dst)
             elif os.path.exists(dst + ".part"): os.remove(dst + ".part")
-        if not ok:                                   # chdman failed, just keep the raw files
+        if not ok:                                   # keep the raw files in their own folder
             d = os.path.join(ROMS, system, base); os.makedirs(d, exist_ok=True)
             for f in [dsc] + cue_parts(dsc):
                 if os.path.exists(f): shutil.move(f, os.path.join(d, os.path.basename(f)))
             out.append(d)
         used.add(dsc); used.update(cue_parts(dsc))
-    for f in files:                                  # already chd etc.
+    for f in files:                                  # ready-made .chd / .m3u etc.
         if f in used or not os.path.exists(f): continue
         if f.lower().endswith((".chd", ".pbp")):
             dst, new = place(f, system)
@@ -371,7 +438,7 @@ def convert_discs(files, folder, system):
 
 # downloading
 def download(url, j):
-    # long timeout, and up to 3 retries that resume where it stopped
+    """Download with a long timeout; retries up to 3 times, resuming where it stopped."""
     os.makedirs(WORK, exist_ok=True)
     jd = os.path.join(WORK, f"dl{j['id']}-{int(time.time())}"); os.makedirs(jd, exist_ok=True)
     j["dir"] = jd
@@ -516,10 +583,16 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
 :root{--bg:#1c0b10;--card:#2a1218;--ink:#f6e8d0;--mut:#b8949b;--acc:#ff4f7b;--ok:#7bd88f;--bad:#ff6b6b}
 body{background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif;margin:0;padding:16px;padding-top:max(16px,env(safe-area-inset-top));max-width:760px;margin:auto}
 h1{color:var(--acc);margin:.2em 0}.card{background:var(--card);border-radius:12px;padding:14px;margin:14px 0}
-textarea,select,button,input{width:100%;box-sizing:border-box;font:inherit;border-radius:8px;border:1px solid #5a2a35;background:#14070a;color:var(--ink);padding:10px}
+textarea,select,button{width:100%;box-sizing:border-box;font:inherit;border-radius:8px;border:1px solid #5a2a35;background:#14070a;color:var(--ink);padding:10px}
 textarea{min-height:110px}button{background:var(--acc);color:#1c0b10;font-weight:700;border:0;margin-top:10px;cursor:pointer}
 .row{display:flex;gap:10px;align-items:baseline;border-top:1px solid #3a1a22;padding:8px 0}.row:first-child{border:0}
-.st{min-width:110px;font-weight:700}.already{color:#ffc857}
+.st{min-width:110px;font-weight:700}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
+.touch{margin-top:10px;height:230px;border-radius:12px;border:1px dashed #ff4f7b;background:#14070a;color:#b8949b;
+display:flex;align-items:center;justify-content:center;text-align:center;font-size:.85em;padding:10px;touch-action:none;user-select:none}
+#files{width:100%;box-sizing:border-box}
+input{font:inherit;border-radius:8px;border:1px solid #5a2a35;background:#14070a;color:#f6e8d0;padding:10px}.pad button{margin:0;padding:12px 4px}
+.sec{background:#3a1a22!important;color:var(--ink)!important}.already{color:#ffc857}
 .ask{display:flex;gap:8px;margin-top:8px}.ask button{margin:0;padding:8px}.ask .skip{background:#3a1a22;color:var(--ink)}.done{color:var(--ok)}.failed,.needs{color:var(--bad)}.mut{color:var(--mut);font-size:.9em;word-break:break-all}
 </style></head><body><h1>RomDrop</h1><div class="mut">Paste direct download links, one per line</div>
 <form class="card" method="post" action="/add"><textarea name="urls" placeholder="https://..."></textarea>
@@ -528,12 +601,46 @@ textarea{min-height:110px}button{background:var(--acc);color:#1c0b10;font-weight
 <input type="file" id="files" multiple style="margin:10px 0">
 <button type="button" onclick="up()">Upload &amp; sort</button><div id="upmsg" class="mut" style="margin-top:8px"></div></div>
 <div class="card"><b>Activity</b>%JOBS%</div>
+<div class="card" id="remote"><b>Remote</b> <span class="mut">control the console's screen</span>
+<div id="pad" class="touch">touchpad &middot; drag to move &middot; tap to click &middot; two fingers to scroll</div>
+<div class="pad"><button data-m="left">Left click</button><button data-m="middle" class="sec">Middle</button><button data-m="right">Right click</button></div>
+<div class="pad"><button data-k="esc">Esc</button><button data-k="up">&uarr;</button><button data-k="enter">Enter</button>
+<button data-k="left">&larr;</button><button data-k="down">&darr;</button><button data-k="right">&rarr;</button>
+<button data-k="tab" class="sec">Tab</button><button data-k="space" class="sec">Space</button><button data-k="backspace" class="sec">&#9003;</button></div>
+<div style="display:flex;gap:8px;margin-top:8px"><input id="txt" placeholder="type text on the console" style="flex:1">
+<button id="typebtn" style="width:auto;margin:0">Type</button></div>
+<div class="pad"><button data-k="reload" class="sec">Refresh games</button><button data-k="restart_es" class="sec">Restart menu</button>
+<button data-k="reboot" class="sec">Reboot</button></div>
+<div id="rmsg" class="mut" style="margin-top:6px">%REMOTE%</div></div>
 <div class="mut">Or copy files into <b>romdrop/drop</b> on the share (or <b>romdrop/drop/&lt;system&gt;</b> to choose the system).</div>
 <script>
 var busy=false;
 function picking(){var f=document.getElementById('files');return f&&f.files&&f.files.length>0}
+var lastUse=0;
+document.addEventListener('submit',function(){var p=document.querySelector('input[name=pin]');
+  document.querySelectorAll('.pinmirror').forEach(function(m){m.value=p?p.value:''})},true);
 setInterval(function(){var a=document.activeElement;
-  if(!busy&&!picking()&&!(a&&a.tagName=='TEXTAREA'))location.reload()},4000);
+  if(!busy&&!picking()&&Date.now()-lastUse>20000&&!(a&&(a.tagName=='TEXTAREA'||a.tagName=='INPUT')))location.reload()},4000);
+function pinq(){var p=document.querySelector('input[name=pin]');return p&&p.value?'&pin='+encodeURIComponent(p.value):''}
+function post(u,b){b+=pinq();lastUse=Date.now();return fetch(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b})
+  .then(function(r){return r.text()}).then(function(t){if(t)document.getElementById('rmsg').textContent=t}).catch(function(){})}
+document.querySelectorAll('[data-k]').forEach(function(b){b.onclick=function(){
+  if(b.dataset.k=='reboot'&&!confirm('Reboot the console?'))return; post('/remote','k='+b.dataset.k)}});
+document.querySelectorAll('[data-m]').forEach(function(b){b.onclick=function(){post('/mouse','click='+b.dataset.m)}});
+document.getElementById('typebtn').onclick=function(){var t=document.getElementById('txt');post('/remote','k=type&text='+encodeURIComponent(t.value));t.value=''};
+(function(){var pad=document.getElementById('pad'),lx=0,ly=0,ax=0,ay=0,aw=0,moved=0,t0=0,two=false,timer=null;
+ function flush(){if(ax||ay||aw){var b='dx='+Math.round(ax)+'&dy='+Math.round(ay)+'&wheel='+aw+pinq();ax=ay=aw=0;
+   lastUse=Date.now();fetch('/mouse',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b}).catch(function(){})}}
+ pad.addEventListener('touchstart',function(ev){ev.preventDefault();var t=ev.touches[0];lx=t.clientX;ly=t.clientY;moved=0;t0=Date.now();
+   two=ev.touches.length>1;if(!timer)timer=setInterval(flush,33)},{passive:false});
+ pad.addEventListener('touchmove',function(ev){ev.preventDefault();var t=ev.touches[0],dx=t.clientX-lx,dy=t.clientY-ly;lx=t.clientX;ly=t.clientY;
+   moved+=Math.abs(dx)+Math.abs(dy);
+   if(ev.touches.length>1||two){two=true;aw+=dy>3?-1:(dy<-3?1:0)}else{var acc=1+Math.min(Math.abs(dx)+Math.abs(dy),30)/10;ax+=dx*2*acc;ay+=dy*2*acc}},{passive:false});
+ pad.addEventListener('touchend',function(ev){ev.preventDefault();if(ev.touches.length)return;flush();clearInterval(timer);timer=null;
+   if(!two&&moved<8&&Date.now()-t0<300)post('/mouse','click=left');two=false},{passive:false});
+ var down=false;pad.onmousedown=function(e){down=true;lx=e.clientX;ly=e.clientY;if(!timer)timer=setInterval(flush,33)};
+ window.onmouseup=function(){down=false};pad.onmousemove=function(e){if(down){ax+=(e.clientX-lx)*2;ay+=(e.clientY-ly)*2;lx=e.clientX;ly=e.clientY}};
+})();
 function up(){
   var fs=document.getElementById('files').files, msg=document.getElementById('upmsg');
   if(!fs.length){msg.textContent='Pick a file first.';return}
@@ -588,14 +695,14 @@ class H(BaseHTTPRequestHandler):
             f'<div class="row"><span class="st {html.escape(j["status"].split()[0])}">{html.escape(j["status"])}</span>'
             f'<span>{html.escape(j.get("src_label") or os.path.basename(urllib.parse.unquote(j["src"])) or j["src"])}'
             f'<br><span class="mut">{html.escape(j["detail"])}</span>'
-            + (f'<form method="post" action="/resolve" class="ask"><input type="hidden" name="id" value="{j["id"]}">'
+            + (f'<form method="post" action="/resolve" class="ask"><input type="hidden" name="id" value="{j["id"]}"><input type="hidden" name="pin" class="pinmirror">'
                f'<button name="do" value="add">Add anyway</button><button name="do" value="skip" class="skip">Skip</button></form>'
                if j.get("pending") else "")
             + '</span></div>' for j in js) or \
             '<div class="mut">Nothing yet.</div>'
         pin = ('<input name="pin" type="password" inputmode="numeric" placeholder="PIN" '
-               'style="margin-bottom:10px">') if PIN else ""
-        self._send(PAGE.replace("%OPTIONS%", opts).replace("%JOBS%", rows).replace("%PIN%", pin))
+               'style="margin-bottom:10px;width:100%;box-sizing:border-box">') if PIN else ""
+        self._send(PAGE.replace("%PIN%", pin).replace("%REMOTE%", html.escape(last_remote[0])).replace("%OPTIONS%", opts).replace("%JOBS%", rows))
     def do_PUT(self):
         if not self.path.startswith("/upload"):
             return self._send("not found", 404, "text/plain")
@@ -626,6 +733,36 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         form = urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace"))
+        if PIN and self.path.startswith(("/add", "/remote", "/mouse", "/resolve")) and \
+                (form.get("pin") or [""])[0].strip() != PIN:
+            if self.path.startswith("/add"):
+                return self._send("<p style='font:18px sans-serif'>Wrong PIN. <a href='/'>Back</a></p>", 403)
+            return self._send("wrong PIN - type it in the PIN box at the top first", 403, "text/plain")
+        if self.path.startswith("/mouse"):
+            try:
+                mouse(int(float((form.get("dx") or ["0"])[0])), int(float((form.get("dy") or ["0"])[0])),
+                      (form.get("click") or [None])[0], int(float((form.get("wheel") or ["0"])[0])))
+                return self._send("", 200, "text/plain")
+            except Exception as x:
+                return self._send(f"mouse didn't work: {x}", 200, "text/plain")
+        if self.path.startswith("/remote"):
+            k = (form.get("k") or [""])[0]; msg = ""
+            try:
+                if k in KEYS:
+                    ok, how = press(k); msg = f"pressed {k}" if ok else how
+                elif k == "type":
+                    t = (form.get("text") or [""])[0][:300]
+                    ok, how = press(text=t); msg = f"typed {len(t)} characters" if ok else how
+                elif k == "reload":
+                    reload_es(); msg = "game lists refreshed"
+                elif k == "restart_es":
+                    subprocess.Popen(["batocera-es-swissknife", "--restart"]); msg = "restarting the menu..."
+                elif k == "reboot":
+                    subprocess.Popen(["reboot"]); msg = "rebooting..."
+            except Exception as x:
+                msg = f"didn't work: {x}"
+            last_remote[0] = time.strftime("%H:%M:%S ") + msg; log("remote: " + msg)
+            return self._send(last_remote[0], 200, "text/plain")
         if self.path.startswith("/resolve"):
             jid, do = (form.get("id") or ["0"])[0], (form.get("do") or [""])[0]
             with jobs_lock: j = next((x for x in jobs if str(x["id"]) == jid and x.get("pending")), None)
@@ -637,8 +774,6 @@ class H(BaseHTTPRequestHandler):
                 if os.path.realpath(d).startswith(os.path.realpath(WORK) + os.sep): shutil.rmtree(d, ignore_errors=True)
                 setj(j, "skipped", "kept the copy you already had")
             self.send_response(303); self.send_header("Location", "/"); self.end_headers(); return
-        if PIN and (form.get("pin") or [""])[0].strip() != PIN:
-            return self._send("<p style='font:18px sans-serif'>Wrong PIN. <a href='/'>Back</a></p>", 403)
         system = (form.get("system") or ["auto"])[0]
         if system != "auto" and system not in systems_list(): system = "auto"
         for u in (form.get("urls") or [""])[0].split():
