@@ -7,7 +7,7 @@ Drop folder: /userdata/romdrop/drop (romdrop/drop on the share)
 Log:         /userdata/system/logs/romdrop.log
 
 Optional settings (env vars, or put them in /userdata/system/romdrop/romdrop.conf):
-  ROMDROP_PORT  ROMDROP_ROMS  ROMDROP_BASE  ROMDROP_LOG  ROMDROP_PIN
+  ROMDROP_PORT  ROMDROP_ROMS  ROMDROP_BASE  ROMDROP_LOG  ROMDROP_PIN  ROMDROP_TERMINAL
 
 Only grab stuff you're allowed to.  github.com/waifoof/RomDrop - MIT
 """
@@ -23,6 +23,7 @@ UNSORTED = os.path.join(BASE, "unsorted")
 LOG = os.environ.get("ROMDROP_LOG", "/userdata/system/logs/romdrop.log")
 PORT = int(os.environ.get("ROMDROP_PORT", "8088"))
 PIN = os.environ.get("ROMDROP_PIN", "").strip()
+TERMINAL = os.environ.get("ROMDROP_TERMINAL", "1").strip().lower() not in ("0", "no", "off", "false")
 
 # which systems are which
 ARCADE = {"mame", "fbneo", "neogeo", "naomi", "naomi2", "atomiswave", "cave3rd", "model2", "model3",
@@ -572,6 +573,33 @@ def watch_drop():
             log("drop watcher: " + str(x))
         time.sleep(10)
 
+# terminal: runs a shell command on the box (as root, like ssh) and keeps the folder you cd into
+term_cwd = ["/userdata"]
+term_lock = threading.Lock()
+TERM_MARK = "\x00romdrop-end\x00"
+
+def run_term(cmd, timeout=120):
+    with term_lock:
+        cwd = term_cwd[0] if os.path.isdir(term_cwd[0]) else "/userdata"
+        script = f'cd {shlex_quote(cwd)} 2>/dev/null\n{cmd}\n__rc=$?\nprintf "{TERM_MARK.encode("unicode_escape").decode()}%s\\n%s" "$__rc" "$(pwd)"\n'
+        try:
+            r = subprocess.run(["bash", "-c", script], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=timeout, env=dict(os.environ, TERM="dumb"))
+            out = r.stdout.decode(errors="replace")
+        except subprocess.TimeoutExpired as x:
+            out = (x.stdout or b"").decode(errors="replace") + f"\n[stopped after {timeout} s - for long jobs end the command with >/dev/null 2>&1 &]"
+            return out[-65536:], "?", cwd
+        rc = "?"
+        if TERM_MARK in out:
+            out, tail = out.rsplit(TERM_MARK, 1)
+            rc, _, newcwd = tail.partition("\n")
+            if newcwd and os.path.isdir(newcwd): term_cwd[0] = newcwd
+        if len(out) > 65536: out = "[... cut, showing the end]\n" + out[-65536:]
+        return out, rc, term_cwd[0]
+
+def shlex_quote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
 # the web page
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>RomDrop</title>
@@ -593,6 +621,8 @@ display:flex;align-items:center;justify-content:center;text-align:center;font-si
 #files{width:100%;box-sizing:border-box}
 input{font:inherit;border-radius:8px;border:1px solid #5a2a35;background:#14070a;color:#f6e8d0;padding:10px}.pad button{margin:0;padding:12px 4px}
 .sec{background:#3a1a22!important;color:var(--ink)!important}.already{color:#ffc857}
+.tout{background:#14070a;border:1px solid #5a2a35;border-radius:8px;padding:10px;margin:10px 0 0;max-height:340px;overflow:auto;
+white-space:pre-wrap;word-break:break-all;font:13px/1.4 ui-monospace,Menlo,Consolas,monospace;color:#f6e8d0}
 .ask{display:flex;gap:8px;margin-top:8px}.ask button{margin:0;padding:8px}.ask .skip{background:#3a1a22;color:var(--ink)}.done{color:var(--ok)}.failed,.needs{color:var(--bad)}.mut{color:var(--mut);font-size:.9em;word-break:break-all}
 </style></head><body><h1>RomDrop</h1><div class="mut">Paste direct download links, one per line</div>
 <form class="card" method="post" action="/add"><textarea name="urls" placeholder="https://..."></textarea>
@@ -612,6 +642,7 @@ input{font:inherit;border-radius:8px;border:1px solid #5a2a35;background:#14070a
 <div class="pad"><button data-k="reload" class="sec">Refresh games</button><button data-k="restart_es" class="sec">Restart menu</button>
 <button data-k="reboot" class="sec">Reboot</button></div>
 <div id="rmsg" class="mut" style="margin-top:6px">%REMOTE%</div></div>
+%TERMINAL%
 <div class="mut">Or copy files into <b>romdrop/drop</b> on the share (or <b>romdrop/drop/&lt;system&gt;</b> to choose the system).</div>
 <script>
 var busy=false;
@@ -641,6 +672,22 @@ document.getElementById('typebtn').onclick=function(){var t=document.getElementB
  var down=false;pad.onmousedown=function(e){down=true;lx=e.clientX;ly=e.clientY;if(!timer)timer=setInterval(flush,33)};
  window.onmouseup=function(){down=false};pad.onmousemove=function(e){if(down){ax+=(e.clientX-lx)*2;ay+=(e.clientY-ly)*2;lx=e.clientX;ly=e.clientY}};
 })();
+(function(){var i=document.getElementById('tcmd');if(!i)return;var o=document.getElementById('tout'),b=document.getElementById('trun'),
+ hist=[],hi=0;
+ try{var sv=sessionStorage.getItem('rdterm');if(sv)o.textContent=sv;hist=JSON.parse(sessionStorage.getItem('rdhist')||'[]');hi=hist.length;o.scrollTop=o.scrollHeight}catch(e){}
+ function keep(){try{sessionStorage.setItem('rdterm',o.textContent.slice(-20000));sessionStorage.setItem('rdhist',JSON.stringify(hist.slice(-50)))}catch(e){}}
+ function run(){var c=i.value;if(!c.trim())return;hist.push(c);hi=hist.length;i.value='';busy=true;b.disabled=true;
+  o.textContent+=c+'\\n';o.scrollTop=o.scrollHeight;
+  fetch('/term',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'cmd='+encodeURIComponent(c)+pinq()})
+  .then(function(r){return r.json().catch(function(){return r.text().then(function(t){return {out:t+'\\n',cwd:'?',rc:'?'}})})})
+  .then(function(j){o.textContent+=j.out+(j.out&&j.out.slice(-1)!='\\n'?'\\n':'')+(j.rc&&j.rc!='0'?'[exit '+j.rc+']\\n':'')+j.cwd+' $ ';})
+  .catch(function(){o.textContent+='[connection dropped]\\n$ '})
+  .then(function(){o.scrollTop=o.scrollHeight;keep();busy=false;b.disabled=false;lastUse=Date.now();i.focus()})}
+ b.onclick=run;
+ i.addEventListener('keydown',function(e){if(e.key=='Enter'){e.preventDefault();run()}
+  else if(e.key=='ArrowUp'&&hi>0){e.preventDefault();i.value=hist[--hi]}
+  else if(e.key=='ArrowDown'){e.preventDefault();hi=Math.min(hist.length,hi+1);i.value=hist[hi]||''}});
+})();
 function up(){
   var fs=document.getElementById('files').files, msg=document.getElementById('upmsg');
   if(!fs.length){msg.textContent='Pick a file first.';return}
@@ -659,6 +706,12 @@ function up(){
 }
 </script>
 </body></html>"""
+
+TERM_CARD = """<div class="card" id="term"><b>Terminal</b> <span class="mut" style="word-break:normal">runs commands on the console, like ssh</span>
+<pre id="tout" class="tout">%CWD% $ </pre>
+<div style="display:flex;gap:8px;margin-top:8px"><input id="tcmd" placeholder="command" autocapitalize="off" autocorrect="off" spellcheck="false" style="flex:1;font-family:ui-monospace,monospace">
+<button id="trun" style="width:auto;margin:0">Run</button></div>
+<div class="mut" style="margin-top:6px;word-break:normal">One command at a time, up to 2 minutes each. To leave something running, end it with <code>&gt;/dev/null 2&gt;&amp;1 &amp;</code>. &uarr; / &darr; for history.</div></div>"""
 
 def systems_list():
     try: return sorted(d for d in os.listdir(ROMS) if os.path.isdir(os.path.join(ROMS, d)))
@@ -702,7 +755,8 @@ class H(BaseHTTPRequestHandler):
             '<div class="mut">Nothing yet.</div>'
         pin = ('<input name="pin" type="password" inputmode="numeric" placeholder="PIN" '
                'style="margin-bottom:10px;width:100%;box-sizing:border-box">') if PIN else ""
-        self._send(PAGE.replace("%PIN%", pin).replace("%REMOTE%", html.escape(last_remote[0])).replace("%OPTIONS%", opts).replace("%JOBS%", rows))
+        self._send(PAGE.replace("%PIN%", pin).replace("%REMOTE%", html.escape(last_remote[0])).replace("%OPTIONS%", opts).replace("%JOBS%", rows)
+                   .replace("%TERMINAL%", TERM_CARD.replace("%CWD%", html.escape(term_cwd[0])) if TERMINAL else ""))
     def do_PUT(self):
         if not self.path.startswith("/upload"):
             return self._send("not found", 404, "text/plain")
@@ -733,11 +787,18 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         form = urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace"))
-        if PIN and self.path.startswith(("/add", "/remote", "/mouse", "/resolve")) and \
+        if PIN and self.path.startswith(("/add", "/remote", "/mouse", "/resolve", "/term")) and \
                 (form.get("pin") or [""])[0].strip() != PIN:
             if self.path.startswith("/add"):
                 return self._send("<p style='font:18px sans-serif'>Wrong PIN. <a href='/'>Back</a></p>", 403)
             return self._send("wrong PIN - type it in the PIN box at the top first", 403, "text/plain")
+        if self.path.startswith("/term"):
+            if not TERMINAL:
+                return self._send("the terminal is turned off (ROMDROP_TERMINAL=0)", 403, "text/plain")
+            cmd = (form.get("cmd") or [""])[0]
+            log("terminal: " + cmd[:200])
+            out, rc, cwd = run_term(cmd)
+            return self._send(json.dumps({"out": out, "rc": rc, "cwd": cwd}), ctype="application/json")
         if self.path.startswith("/mouse"):
             try:
                 mouse(int(float((form.get("dx") or ["0"])[0])), int(float((form.get("dy") or ["0"])[0])),
