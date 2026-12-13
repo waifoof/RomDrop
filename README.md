@@ -68,6 +68,10 @@ batocera-services disable romdrop; batocera-services stop romdrop
 rm -rf /userdata/system/romdrop /userdata/system/services/romdrop
 ```
 
+## Support
+
+If RomDrop saves you some hassle and you feel like it, you can [shout me a coffee on Ko-fi](https://ko-fi.com/waifoof). Totally optional, it's free either way.
+
 ## Licence
 
 MIT. Do whatever you want with it.
